@@ -243,6 +243,46 @@ impl From<&str> for IValue {
     }
 }
 
+/// Owns a list of heap allocated C++ `IValue`s and frees them when dropped.
+///
+/// Converting a Rust [`IValue`] to its C++ counterpart with [`IValue::to_c`] creates a new
+/// strong reference to the underlying data, e.g. to the storage of a tensor argument. That
+/// reference has to be released with `ati_free`, otherwise the data stays alive for as long as
+/// the process runs. Holding the pointers in this guard rather than freeing them explicitly
+/// makes sure this also happens when the libtorch call they are passed to throws, or when
+/// converting one of the later values fails.
+struct CIValues {
+    ptrs: Vec<*mut CIValue>,
+}
+
+impl CIValues {
+    /// Converts the given ivalues to their C++ counterparts, freeing the values that were
+    /// already converted if one of the conversions fails.
+    fn new<T: Borrow<IValue>>(ts: &[T]) -> Result<Self, TchError> {
+        let mut values = CIValues { ptrs: Vec::with_capacity(ts.len()) };
+        for t in ts {
+            values.ptrs.push(t.borrow().to_c()?);
+        }
+        Ok(values)
+    }
+
+    fn as_ptr(&self) -> *const *mut CIValue {
+        self.ptrs.as_ptr()
+    }
+
+    fn len(&self) -> c_int {
+        self.ptrs.len() as c_int
+    }
+}
+
+impl Drop for CIValues {
+    fn drop(&mut self) {
+        for &ptr in self.ptrs.iter() {
+            unsafe { ati_free(ptr) }
+        }
+    }
+}
+
 impl IValue {
     #![allow(unused_unsafe)]
     pub(super) fn to_c(&self) -> Result<*mut CIValue, TchError> {
@@ -253,21 +293,12 @@ impl IValue {
             IValue::Double(f) => ati_double(*f),
             IValue::Bool(b) => ati_bool(i32::from(*b)),
             IValue::Tuple(v) => {
-                let v = v.iter().map(Self::to_c).collect::<Result<Vec<_>, TchError>>()?;
-                let tuple = ati_tuple(v.as_ptr(), v.len() as c_int);
-                for x in v {
-                    ati_free(x);
-                }
-
-                tuple
+                let v = CIValues::new(v)?;
+                ati_tuple(v.as_ptr(), v.len())
             }
             IValue::GenericList(v) => {
-                let v = v.iter().map(Self::to_c).collect::<Result<Vec<_>, TchError>>()?;
-                let list = ati_generic_list(v.as_ptr(), v.len() as c_int);
-                for x in v {
-                    ati_free(x);
-                }
-                list
+                let v = CIValues::new(v)?;
+                ati_generic_list(v.as_ptr(), v.len())
             }
             IValue::IntList(v) => ati_int_list(v.as_ptr(), v.len() as c_int),
             IValue::DoubleList(v) => ati_double_list(v.as_ptr(), v.len() as c_int),
@@ -292,15 +323,12 @@ impl IValue {
                 ati_string_list(v_ptr.as_ptr(), v.len() as c_int)
             }
             IValue::GenericDict(dict) => {
-                let v = dict
-                    .iter()
-                    .flat_map(|(k, v)| vec![Self::to_c(k), Self::to_c(v)])
-                    .collect::<Result<Vec<_>, TchError>>()?;
-                let dict = ati_generic_dict(v.as_ptr(), dict.len() as c_int);
-                for x in v {
-                    ati_free(x);
+                let mut v = CIValues { ptrs: Vec::with_capacity(2 * dict.len()) };
+                for (key, value) in dict.iter() {
+                    v.ptrs.push(Self::to_c(key)?);
+                    v.ptrs.push(Self::to_c(value)?);
                 }
-                dict
+                ati_generic_dict(v.as_ptr(), dict.len() as c_int)
             }
             IValue::Object(Object { c_ivalue }) => {
                 // Clone the object if necessary before passing the pointer to the C++ side.
@@ -488,12 +516,8 @@ impl CModule {
     /// Performs the forward pass for a model on some specified ivalue inputs. This is equivalent
     /// to calling method_is with the 'forward' method name, and returns an arbitrary ivalue.
     pub fn forward_is<T: Borrow<IValue>>(&self, ts: &[T]) -> Result<IValue, TchError> {
-        let ts = ts.iter().map(|x| x.borrow().to_c()).collect::<Result<Vec<_>, TchError>>()?;
-        let c_ivalue =
-            unsafe_torch_err!(atm_forward_(self.c_module, ts.as_ptr(), ts.len() as c_int));
-        for x in ts {
-            unsafe { ati_free(x) }
-        }
+        let ts = CIValues::new(ts)?;
+        let c_ivalue = unsafe_torch_err!(atm_forward_(self.c_module, ts.as_ptr(), ts.len()));
         IValue::from_c(c_ivalue)
     }
 
@@ -520,17 +544,14 @@ impl CModule {
         method_name: &str,
         ts: &[T],
     ) -> Result<IValue, TchError> {
-        let ts = ts.iter().map(|x| x.borrow().to_c()).collect::<Result<Vec<_>, TchError>>()?;
+        let ts = CIValues::new(ts)?;
         let method_name = std::ffi::CString::new(method_name)?;
         let c_ivalue = unsafe_torch_err!(atm_method_(
             self.c_module,
             method_name.as_ptr(),
             ts.as_ptr(),
-            ts.len() as c_int
+            ts.len()
         ));
-        for x in ts {
-            unsafe { ati_free(x) }
-        }
         IValue::from_c(c_ivalue)
     }
 
@@ -540,17 +561,14 @@ impl CModule {
         clz_name: &str,
         ts: &[T],
     ) -> Result<IValue, TchError> {
-        let ts = ts.iter().map(|x| x.borrow().to_c()).collect::<Result<Vec<_>, TchError>>()?;
+        let ts = CIValues::new(ts)?;
         let clz_name = std::ffi::CString::new(clz_name)?;
         let c_ivalue = unsafe_torch_err!(atm_create_class_(
             self.c_module,
             clz_name.as_ptr(),
             ts.as_ptr(),
-            ts.len() as c_int
+            ts.len()
         ));
-        for x in ts {
-            unsafe { ati_free(x) }
-        }
         IValue::from_c(c_ivalue)
     }
 
@@ -812,17 +830,14 @@ impl Object {
         method_name: &str,
         ts: &[T],
     ) -> Result<IValue, TchError> {
-        let ts = ts.iter().map(|x| x.borrow().to_c()).collect::<Result<Vec<_>, TchError>>()?;
+        let ts = CIValues::new(ts)?;
         let method_name = std::ffi::CString::new(method_name)?;
         let c_ivalue = unsafe_torch_err!(ati_object_method_(
             self.c_ivalue,
             method_name.as_ptr(),
             ts.as_ptr(),
-            ts.len() as c_int
+            ts.len()
         ));
-        for x in ts {
-            unsafe { ati_free(x) }
-        }
         IValue::from_c(c_ivalue)
     }
 
