@@ -188,3 +188,39 @@ fn specialized_dict() {
     assert_eq!(Vec::<f64>::try_from(&result.0).unwrap(), [1.0, 2.0, 3.0]);
     assert_eq!(Vec::<f64>::try_from(&result.1).unwrap(), [1.0, 7.0])
 }
+
+// The C++ IValues built for the arguments of a jit call used to be freed only after the call
+// returned successfully, so any call that threw leaked the storage of its tensor arguments for
+// the lifetime of the process.
+#[cfg(target_os = "linux")]
+fn resident_bytes() -> usize {
+    let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+    let pages: usize = statm.split_whitespace().nth(1).unwrap().parse().unwrap();
+    pages * 4096
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn jit_no_leak_on_error() {
+    let mod_ = tch::CModule::load("tests/foo.pt").unwrap();
+    // 64MB per call, so 16 iterations leak 1GB if the arguments are not freed.
+    let numel: i64 = 16 * 1024 * 1024;
+    let iters = 16;
+    let call = || {
+        let xs = Tensor::ones([numel], (Kind::Float, tch::Device::Cpu));
+        // forward takes two arguments, so both of these throw within libtorch.
+        mod_.forward_is(&[IValue::from(xs.shallow_clone())]).unwrap_err();
+        mod_.method_is("forward", &[IValue::from(xs)]).unwrap_err();
+    };
+    // Warm up so that the one-off allocations of the first call are not measured.
+    call();
+    let before = resident_bytes();
+    for _ in 0..iters {
+        call();
+    }
+    let after = resident_bytes();
+    assert!(
+        after < before + 4 * numel as usize * std::mem::size_of::<f32>(),
+        "jit calls that returned an error leaked memory, resident bytes {before} -> {after}"
+    );
+}
