@@ -49,7 +49,12 @@ c10::List<c10::optional<torch::Tensor>> of_carray_tensor_opt(torch::Tensor **vs,
   return c10::List<c10::optional<torch::Tensor>>(result);
 }
 
+// XPU (Intel GPU) device i is passed as XPU_DEVICE_BASE - i. Must match XPU_C_INT_BASE in
+// src/wrappers/device.rs.
+static const int XPU_DEVICE_BASE = -100;
+
 at::Device device_of_int(int d) {
+    if (d <= XPU_DEVICE_BASE) return at::Device(at::kXPU, /*index=*/XPU_DEVICE_BASE - d);
     if (d == -3) return at::Device(at::kVulkan);
     if (d == -2) return at::Device(at::kMPS);
     if (d < 0) return at::Device(at::kCPU);
@@ -211,6 +216,7 @@ int at_device(tensor t) {
     if (device.type() == at::kMPS) return -2;
     if (device.type() == at::kVulkan) return -3;
     if (device.type() == at::kCUDA) return device.index();
+    if (device.type() == at::kXPU) return XPU_DEVICE_BASE - (device.has_index() ? device.index() : 0);
   )
   return -2;
 }
@@ -978,6 +984,16 @@ void atc_manual_seed_all(uint64_t seed) {
 
 void atc_synchronize(int64_t device_index) {
   PROTECT(return torch::cuda::synchronize(device_index);)
+}
+
+int atc_xpu_device_count() {
+  // hasXPU() is false when libtorch was built without the XPU backend; the hooks then throw.
+  PROTECT(return at::hasXPU() ? at::detail::getXPUHooks().getNumGPUs() : 0;)
+  return 0;
+}
+
+void atc_xpu_synchronize(int64_t device_index) {
+  PROTECT(at::detail::getXPUHooks().deviceSynchronize(device_index);)
 }
 
 int atc_user_enabled_cudnn() {

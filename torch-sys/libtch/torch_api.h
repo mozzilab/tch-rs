@@ -192,6 +192,12 @@ void atc_manual_seed_all(uint64_t seed);
 void atc_synchronize(int64_t device_index);
 
 
+/// Returns the number of XPU (Intel GPU) devices available.
+int atc_xpu_device_count();
+
+/// Waits for all kernels submitted to an XPU device to complete.
+void atc_xpu_synchronize(int64_t device_index);
+
 int atc_user_enabled_cudnn();
 void atc_set_user_enabled_cudnn(int b);
 void atc_set_benchmark_cudnn(int b);

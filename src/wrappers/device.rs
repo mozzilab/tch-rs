@@ -11,6 +11,33 @@ pub enum Device {
     Mps,
     /// The main Vulkan device.
     Vulkan,
+    /// An Intel GPU (the "XPU" backend), by device index. Needs an XPU build of libtorch.
+    Xpu(usize),
+}
+
+/// First C code used for XPU devices: `Xpu(i)` is passed across the FFI boundary as
+/// `XPU_C_INT_BASE - i`. Must match `XPU_DEVICE_BASE` in torch_api.cpp.
+const XPU_C_INT_BASE: libc::c_int = -100;
+
+/// Intel GPU (XPU) related helper functions.
+pub enum Xpu {}
+impl Xpu {
+    /// Returns the number of XPU devices available. This is 0 when libtorch was built without
+    /// the XPU backend or when no Intel GPU driver/device is present.
+    pub fn device_count() -> i64 {
+        let res = unsafe_torch!(torch_sys::xpu::atc_xpu_device_count());
+        i64::from(res)
+    }
+
+    /// Returns true if at least one XPU device is available.
+    pub fn is_available() -> bool {
+        Self::device_count() > 0
+    }
+
+    /// Waits for all kernels submitted to an XPU device to complete.
+    pub fn synchronize(device_index: i64) {
+        unsafe_torch!(torch_sys::xpu::atc_xpu_synchronize(device_index));
+    }
 }
 
 /// Cuda related helper functions.
@@ -89,6 +116,7 @@ impl Device {
             Device::Cuda(device_index) => device_index as libc::c_int,
             Device::Mps => -2,
             Device::Vulkan => -3,
+            Device::Xpu(device_index) => XPU_C_INT_BASE - device_index as libc::c_int,
         }
     }
 
@@ -98,6 +126,7 @@ impl Device {
             -2 => Device::Mps,
             -3 => Device::Vulkan,
             index if index >= 0 => Device::Cuda(index as usize),
+            code if code <= XPU_C_INT_BASE => Device::Xpu((XPU_C_INT_BASE - code) as usize),
             _ => panic!("unexpected device {v}"),
         }
     }
@@ -114,7 +143,33 @@ impl Device {
     pub fn is_cuda(self) -> bool {
         match self {
             Device::Cuda(_) => true,
-            Device::Cpu | Device::Mps | Device::Vulkan => false,
+            Device::Cpu | Device::Mps | Device::Vulkan | Device::Xpu(_) => false,
         }
+    }
+
+    pub fn is_xpu(self) -> bool {
+        matches!(self, Device::Xpu(_))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Device;
+
+    #[test]
+    fn c_int_round_trip() {
+        for device in [
+            Device::Cpu,
+            Device::Cuda(0),
+            Device::Cuda(3),
+            Device::Mps,
+            Device::Vulkan,
+            Device::Xpu(0),
+            Device::Xpu(2),
+        ] {
+            assert_eq!(Device::from_c_int(device.c_int()), device);
+        }
+        assert_eq!(Device::Xpu(0).c_int(), -100);
+        assert_eq!(Device::Xpu(1).c_int(), -101);
     }
 }

@@ -451,6 +451,9 @@ fn main() -> anyhow::Result<()> {
             || si_lib.join("torch_cuda_cpp.dll").exists();
         let use_hip =
             si_lib.join("libtorch_hip.so").exists() || si_lib.join("torch_hip.dll").exists();
+        // Intel GPU ("XPU") build of libtorch: the XPU kernels live in their own library.
+        let use_xpu =
+            si_lib.join("libtorch_xpu.so").exists() || si_lib.join("torch_xpu.dll").exists();
         println!("cargo:rustc-link-search=native={}", si_lib.display());
 
         system_info.make();
@@ -467,6 +470,9 @@ fn main() -> anyhow::Result<()> {
         }
         if use_hip {
             system_info.link("torch_hip")
+        }
+        if use_xpu {
+            system_info.link("torch_xpu")
         }
         if cfg!(feature = "python-extension") {
             system_info.link("torch_python")
@@ -498,6 +504,9 @@ fn main() -> anyhow::Result<()> {
         system_info.link("c10");
         if use_hip {
             system_info.link("c10_hip");
+        }
+        if use_xpu {
+            system_info.link("c10_xpu");
         }
 
         let target = env::var("TARGET").context("TARGET variable not set")?;
